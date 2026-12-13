@@ -1,0 +1,9 @@
+{
+  "id": "see-yourself",
+  "title": "See Yourself",
+  "description": "Journal Notes with rich text, image galleries, sound, and per-player access.",
+  "version": "1.0.0",
+  "compatibility": { "minimum": "14", "verified": "14.371" },
+  "esmodules": ["scripts/main.mjs"],
+  "styles": ["styles/see-yourself.css"]
+}
