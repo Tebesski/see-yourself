@@ -1,7 +1,9 @@
-import {canViewPin, element, isPin, mediaPath, MODULE_ID, readReveal} from "./journal.mjs";
+import {canViewPin, element, hasPinPermission, isPin, mediaPath, MODULE_ID, pinIsHidden, readReveal} from "./journal.mjs";
+import {RevealIndex} from "./reveal-index.mjs";
 
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const MAX_RIPPLES = 4;
+const RIPPLE_SEGMENTS = 128;
 const RIPPLE_DURATION = 4400;
 const REVEAL_DELAY = 700;
 const REVEAL_CAMERA_DURATION = 800;
@@ -15,10 +17,14 @@ const REVEAL_ZOOM = 1.25;
 const segmenter = new Intl.Segmenter(undefined, {granularity: "grapheme"});
 const delayedEffects = new Set();
 const discovered = new Set();
+const discoveriesToSave = new Map();
 const pending = new Set();
+const showing = new Map();
 const waves = [];
 const rippleMeshes = [];
 const movedTokens = new Set();
+const changedNotes = new Set();
+let savingDiscoveries = false;
 let candidates;
 let checkAllTokens = false;
 let checkFrame;
@@ -87,20 +93,126 @@ function hasDiscovered(note) {
 }
 
 export function isRevealVisible(note) {
-  return game.user.isGM || !note.getFlag(MODULE_ID, "reveal.enabled") || hasDiscovered(note);
+  if (game.user.isGM) return true;
+  const show = note.getFlag(MODULE_ID, "showReveal");
+  if (show) return show.users === null || (show.users?.includes(game.user.id) && showing.get(note) !== show.id);
+  return !note.getFlag(MODULE_ID, "reveal.enabled") || hasDiscovered(note);
 }
 
-function rememberDiscovery(note, attempt = 0) {
-  const key = `flags.${MODULE_ID}.${discoveryKey(note)}`;
-  game.user.update({[key]: true}).catch(error => {
-    if (attempt < 2) setTimeout(() => rememberDiscovery(note, attempt + 1), 1300 * (attempt + 1));
-    else Hooks.onError("See Yourself reveal history", error, {log: "error", notify: "warn"});
-  });
+function rememberDiscovery(note) {
+  discoveriesToSave.set(note.uuid, discoveryKey(note));
+  if (savingDiscoveries) return;
+  savingDiscoveries = true;
+  queueMicrotask(flushDiscoveries);
+}
+
+async function flushDiscoveries() {
+  const batch = new Map(discoveriesToSave);
+  discoveriesToSave.clear();
+  const updates = Object.fromEntries(Array.from(batch.values(), key => [`flags.${MODULE_ID}.${key}`, true]));
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await game.user.update(updates);
+      for (const [uuid, key] of batch) {
+        if (game.user.getFlag(MODULE_ID, key) === true) discovered.delete(uuid);
+      }
+      break;
+    } catch (error) {
+      if (attempt >= 2) {
+        Hooks.onError("See Yourself reveal history", error, {log: "error", notify: "warn"});
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 1300 * (attempt + 1)));
+    }
+  }
+  if (discoveriesToSave.size) queueMicrotask(flushDiscoveries);
+  else savingDiscoveries = false;
 }
 
 function isEligible(note) {
   return note.parent === canvas.scene && note.parent.notes.get(note.id) === note
-    && isPin(note) && canViewPin(note) && !isRevealVisible(note);
+    && isPin(note) && note.getFlag(MODULE_ID, "reveal.enabled") && !note.getFlag(MODULE_ID, "showReveal")
+    && !hasDiscovered(note) && canViewPin(note);
+}
+
+function audienceAt(note, distance) {
+  const target = {x: note.x, y: note.y};
+  const span = revealSpan(canvas.grid, distance);
+  const tokens = note.parent.tokens.filter(token => {
+    if (token.hidden || !token.actor) return false;
+    const {x, y} = token.getCenterPoint();
+    return Math.abs(x - target.x) <= span && Math.abs(y - target.y) <= span
+      && canvas.grid.measurePath([{x, y}, target]).distance <= distance;
+  });
+  return game.users.filter(user => !user.isGM && hasPinPermission(note, user)
+    && tokens.some(token => token.actor.testUserPermission(user, "OWNER"))).map(user => user.id);
+}
+
+export async function toggleRevealVisibility(note) {
+  if (!game.user.isGM) return;
+  const hidden = !pinIsHidden(note);
+  let showReveal = null;
+  if (!hidden) {
+    const {enabled, onShow, distance} = readReveal(note);
+    const users = enabled && onShow ? audienceAt(note, distance) : null;
+    showReveal = {id: foundry.utils.randomID(), users};
+  }
+  await note.update({
+    [`flags.${MODULE_ID}.hidden`]: hidden,
+    [`flags.${MODULE_ID}.showReveal`]: showReveal
+  });
+}
+
+export async function replayReveal(note, mode) {
+  const {enabled, distance} = readReveal(note);
+  if (!game.user.isGM || !enabled) return;
+  const users = audienceAt(note, distance);
+  if (users.length) await note.setFlag(MODULE_ID, "revealCue", {id: foundry.utils.randomID(), mode, users});
+}
+
+function replaySettings(settings, mode) {
+  if (mode === "full") return settings;
+  return {
+    ripple: mode === "ripple",
+    textEnabled: mode === "text",
+    text: settings.text,
+    sound: mode === "sound" ? settings.sound : "",
+    pan: mode === "pan",
+    pinAnimation: mode === "pan"
+  };
+}
+
+export function receiveRevealUpdate(note, flags, userId) {
+  if (!flags || !canvas.ready || note.parent !== canvas.scene || !game.users.get(userId)?.isGM) return;
+  const isGM = game.user.isGM;
+  if (isGM && game.user.id !== userId) return;
+  const receives = users => isGM ? Boolean(users?.length) : users?.includes(game.user.id);
+  if ("showReveal" in flags || flags.hidden === true) showing.delete(note);
+  const show = "showReveal" in flags ? note.getFlag(MODULE_ID, "showReveal") : null;
+  const cue = "revealCue" in flags ? note.getFlag(MODULE_ID, "revealCue") : null;
+  const reveal = readReveal(note);
+  if (!reveal.enabled || !hasPinPermission(note)) return;
+  if (!pinIsHidden(note) && receives(show?.users)) {
+    if (!isGM) showing.set(note, show.id);
+    startRevealJobs([{
+      note, settings: reveal, showId: show.id, hidden: false, x: note.x, y: note.y
+    }]);
+  }
+  if (receives(cue?.users)) {
+    startRevealJobs([{
+      note, settings: replaySettings(reveal, cue.mode), replay: true, hidden: pinIsHidden(note),
+      showId: note.getFlag(MODULE_ID, "showReveal")?.id, x: note.x, y: note.y
+    }]);
+  }
+}
+
+function canContinueJob(job) {
+  const {note, replay, showId, hidden} = job;
+  if (!canvas.ready || note.parent !== canvas.scene || note.parent.notes.get(note.id) !== note || !isPin(note)) return false;
+  if (replay || showId) {
+    return pinIsHidden(note) === hidden && showId === note.getFlag(MODULE_ID, "showReveal")?.id && hasPinPermission(note);
+  }
+  return canViewPin(note) && !note.getFlag(MODULE_ID, "showReveal");
 }
 
 function revealMessage(text) {
@@ -195,21 +307,32 @@ function startCue(jobs) {
   if (sound) playRevealSound(sound.settings.sound, sound.note.parent);
 }
 
-function finishReveal({note, settings, sequence}) {
-  pending.delete(note.uuid);
-  if (!isEligible(note) || !note.object) return;
-  discovered.add(note.uuid);
-  candidates?.delete(note);
-  rememberDiscovery(note);
+function clearPending(job) {
+  if (job.replay) return;
+  if (!job.showId) pending.delete(job.note.uuid);
+  else if (showing.get(job.note) === job.showId) showing.delete(job.note);
+}
+
+function finishReveal(job) {
+  const {note, settings, sequence, replay, showId} = job;
+  clearPending(job);
+  if (!canContinueJob(job) || !note.object) return;
   const pin = note.object;
-  pin.renderFlags.set({refreshState: true});
+  if (!replay) {
+    if (!showId) {
+      if (!isEligible(note)) return;
+      discovered.add(note.uuid);
+      candidates?.delete(note);
+      rememberDiscovery(note);
+    }
+    pin.renderFlags.set({refreshState: true});
+  }
   if (!settings.pinAnimation && !settings.pan && !settings.zoom) return;
-  const pinStillPresent = () => canvas.ready && canvas.scene === note.parent
-    && note.parent.notes.get(note.id) === note && note.object === pin && canViewPin(note);
+  const pinStillPresent = () => canContinueJob(job) && note.object === pin;
   const delay = setTimeout(() => {
     delayedEffects.delete(delay);
     if (!pinStillPresent()) return;
-    if (settings.pinAnimation && !reducedMotion.matches) pin.playRevealGlow();
+    if (settings.pinAnimation && !reducedMotion.matches) pin.playRevealGlow(replay);
     if (settings.pan || settings.zoom) {
       sequence.camera = sequence.camera.then(() => {
         if (!pinStillPresent()) return;
@@ -227,13 +350,13 @@ function finishReveal({note, settings, sequence}) {
 }
 
 function addWave(jobs, cueStarted) {
-  for (const {note} of jobs) pending.add(note.uuid);
+  for (const {note, replay, showId} of jobs) if (!replay && !showId) pending.add(note.uuid);
   waves.push({jobs, cueStarted, limit: 0, radius: 0});
   if (waveFrame === undefined) waveFrame = requestAnimationFrame(renderWaves);
 }
 
 function createRippleGeometry() {
-  const segments = 128;
+  const segments = RIPPLE_SEGMENTS;
   const directions = new Float32Array(segments * 4);
   const offsets = new Float32Array(segments * 2);
   const indices = new Uint16Array(segments * 6);
@@ -253,6 +376,7 @@ function createRippleGeometry() {
 
 class RippleLayer extends PIXI.Container {
   captureRadius = 0;
+  clearRadius = 0;
   #snapshot;
   #context;
   #multisampled;
@@ -286,13 +410,30 @@ class RippleLayer extends PIXI.Container {
       renderer.batch.flush();
       renderer.texture.bind(snapshot);
       // Keep the framebuffer's native orientation and flip the sampling coordinates in the shader.
-      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, left, bottom, left, bottom, right - left, top - bottom);
+      const holeX = this.clearRadius * Math.SQRT1_2 * width / screen.width;
+      const holeY = this.clearRadius * Math.SQRT1_2 * height / screen.height;
+      const xMin = Math.max(left, Math.ceil(width / 2 - holeX));
+      const xMax = Math.min(right, Math.floor(width / 2 + holeX));
+      const yMin = Math.max(bottom, Math.ceil(height / 2 - holeY));
+      const yMax = Math.min(top, Math.floor(height / 2 + holeY));
+      if (xMax > xMin && yMax > yMin && (xMax - xMin) * (yMax - yMin) >= (right - left) * (top - bottom) / 5) {
+        this.#copy(gl, left, bottom, right, yMin);
+        this.#copy(gl, left, yMax, right, top);
+        this.#copy(gl, left, yMin, xMin, yMax);
+        this.#copy(gl, xMax, yMin, right, yMax);
+      } else this.#copy(gl, left, bottom, right, top);
     } else snapshot = canvas.snapshot.getFramebufferTexture(renderer);
     for (const mesh of this.children) {
       mesh.shader.uniforms.uScene = snapshot;
       mesh.shader.uniforms.uFlipY = direct && !source;
     }
     super.render(renderer);
+  }
+
+  #copy(gl, left, bottom, right, top) {
+    if (right > left && top > bottom) {
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, left, bottom, left, bottom, right - left, top - bottom);
+    }
   }
 
   releaseSnapshot() {
@@ -341,12 +482,13 @@ function renderWaves(now) {
   const scale = canvas.stage.scale.x;
   const active = Math.min(waves.length, MAX_RIPPLES);
   let captureRadius = 0;
+  let clearRadius = Infinity;
   for (let index = 0; index < active; index++) {
     const wave = waves[index];
     if (wave.frameTime === undefined) {
       wave.jobs = wave.jobs.filter(job => {
-        if (isEligible(job.note)) return true;
-        pending.delete(job.note.uuid);
+        if (canContinueJob(job)) return true;
+        clearPending(job);
         return false;
       });
       if (!wave.jobs.length) {
@@ -387,11 +529,15 @@ function renderWaves(now) {
     uniforms.uScreen[1] = height;
     uniforms.uOpacity = Math.min(progress * 10, 1, (1 - progress) * 2.5);
     mesh.visible = progress < 1 && radius - thickness < screenEdge;
-    if (mesh.visible && uniforms.uOpacity > 0) captureRadius = Math.max(captureRadius, radius + 1.5 * thickness + 2);
+    if (mesh.visible && uniforms.uOpacity > 0) {
+      captureRadius = Math.max(captureRadius, radius + 1.5 * thickness + 2);
+      // The shader offsets samples outward. Leave padding for mesh chords and linear filtering.
+      clearRadius = Math.min(clearRadius, Math.max(0, (radius - thickness) * Math.cos(Math.PI / RIPPLE_SEGMENTS) - 3));
+    }
     for (let i = wave.jobs.length - 1; i >= 0; i--) {
       const job = wave.jobs[i];
-      if (job.note.x !== job.x || job.note.y !== job.y) {
-        pending.delete(job.note.uuid);
+      if (!job.replay && !job.showId && (job.note.x !== job.x || job.note.y !== job.y)) {
+        clearPending(job);
         wave.jobs.splice(i, 1);
         queueRevealCheck();
       } else if (radius >= job.contact) {
@@ -405,10 +551,26 @@ function renderWaves(now) {
   for (let index = waves.length - 1; index >= 0; index--) if (waves[index].done) waves.splice(index, 1);
   if (rippleLayer) {
     rippleLayer.captureRadius = captureRadius;
+    rippleLayer.clearRadius = clearRadius;
     rippleLayer.visible = captureRadius > 0;
     if (!waves.length) rippleLayer.releaseSnapshot();
   }
   if (waves.length) waveFrame = requestAnimationFrame(renderWaves);
+}
+
+function revealSpan(grid, distance) {
+  const cell = Math.max(grid.size, grid.sizeX ?? grid.size, grid.sizeY ?? grid.size);
+  // Leave room for grid and hex snapping before measuring the exact distance.
+  return grid.distance > 0 && Number.isFinite(cell) ? (distance / grid.distance + 2) * cell : Infinity;
+}
+
+function indexCandidate(note, grid) {
+  if (!isEligible(note)) {
+    candidates.delete(note);
+    return;
+  }
+  const settings = readReveal(note);
+  candidates.set(note, settings, revealSpan(grid, settings.distance));
 }
 
 function checkProximity() {
@@ -422,29 +584,34 @@ function checkProximity() {
   checkAllTokens = false;
   const grid = canvas.grid;
   if (!candidates) {
-    candidates = new Map();
-    const cell = Math.max(grid.size, grid.sizeX ?? grid.size, grid.sizeY ?? grid.size);
-    for (const {document: note} of canvas.notes.placeables) {
-      if (!isEligible(note)) continue;
-      const settings = readReveal(note);
-      // Include two extra cells for grid and hex snapping before measuring the real path.
-      const span = grid.distance > 0 && Number.isFinite(cell) ? (settings.distance / grid.distance + 2) * cell : Infinity;
-      candidates.set(note, {settings, span});
+    candidates = new RevealIndex();
+    for (const note of canvas.scene.notes) indexCandidate(note, grid);
+  } else for (const note of changedNotes) indexCandidate(note, grid);
+  changedNotes.clear();
+  if (!sources.length) return;
+  const matches = new Set();
+  for (const origin of sources) {
+    for (const entry of candidates.near(origin)) {
+      const {note, settings, span} = entry;
+      const {x, y} = note;
+      if (Math.abs(origin.x - x) > span || Math.abs(origin.y - y) > span || matches.has(entry) || pending.has(note.uuid)) continue;
+      if (grid.measurePath([origin, {x, y}]).distance <= settings.distance) matches.add(entry);
     }
   }
-  if (!sources.length) return;
+  if (!matches.size) return;
+  const jobs = Array.from(matches).sort((a, b) => a.order - b.order).map(({note, settings}) => ({
+    note, settings, x: note.x, y: note.y
+  }));
+  startRevealJobs(jobs);
+}
+
+function startRevealJobs(jobs) {
   const immediateJobs = [];
   const rippleJobs = [];
-  let sequence;
-  for (const [note, {settings, span}] of candidates) {
-    if (pending.has(note.uuid)) continue;
-    const {x, y} = note;
-    const withinRange = sources.some(origin => Math.abs(origin.x - x) <= span && Math.abs(origin.y - y) <= span
-      && grid.measurePath([origin, {x, y}]).distance <= settings.distance);
-    if (!withinRange) continue;
-    sequence ??= {camera: Promise.resolve(), zoomed: false};
-    const job = {note, settings, sequence, x, y};
-    if (settings.ripple && !reducedMotion.matches) rippleJobs.push(job);
+  const sequence = {camera: Promise.resolve(), zoomed: false};
+  for (const job of jobs) {
+    job.sequence = sequence;
+    if (job.settings.ripple && !reducedMotion.matches) rippleJobs.push(job);
     else immediateJobs.push(job);
   }
   if (immediateJobs.length) {
@@ -455,15 +622,17 @@ function checkProximity() {
 }
 
 export function queueRevealCheck(token) {
-  if (game.user.isGM || !canvas.ready || candidates?.size === 0) return;
+  if (game.user.isGM || !canvas.ready || (candidates?.entries.size === 0 && !changedNotes.size)) return;
   if (token && (!token.document.isOwner || token.document.hidden)) return;
   if (token) movedTokens.add(token);
   else checkAllTokens = true;
   if (checkFrame === undefined) checkFrame = requestAnimationFrame(checkProximity);
 }
 
-export function refreshRevealCandidates() {
-  candidates = undefined;
+export function refreshRevealCandidates(note) {
+  if (game.user.isGM || (note && note.parent !== canvas.scene)) return;
+  if (note) changedNotes.add(note);
+  else candidates = undefined;
   queueRevealCheck();
 }
 
@@ -476,7 +645,7 @@ export function syncRevealHistory(history) {
     if (!note || discovered.has(note.uuid)) continue;
     note.object?.renderFlags.set({refreshVisibility: true});
     if (history[key] === true) candidates?.delete(note);
-    else refreshRevealCandidates();
+    else refreshRevealCandidates(note);
   }
 }
 
@@ -490,8 +659,10 @@ export function clearRevealEffects() {
   candidates = undefined;
   checkAllTokens = false;
   movedTokens.clear();
+  changedNotes.clear();
   waves.length = 0;
   pending.clear();
+  showing.clear();
   for (const mesh of rippleMeshes) {
     if (!mesh || mesh.destroyed) continue;
     const shader = mesh.shader;

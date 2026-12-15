@@ -183,8 +183,18 @@
   scrollbar-width: thin;
 }
 
-.sy-pin-menu { display: grid; gap: 2px; width: 136px; padding: 4px; }
-.sy-pin-menu[hidden] { display: none; }
+.sy-pin-menu, .sy-replay-menu { display: grid; gap: 2px; box-sizing: border-box; width: 186px; padding: 4px; }
+.sy-pin-menu[hidden], .sy-pin-menu [hidden] { display: none; }
+.sy-replay-menu {
+  position: fixed;
+  left: var(--sy-submenu-left);
+  top: var(--sy-submenu-top);
+  border: 1px solid var(--sy-line);
+  border-radius: 5px;
+  background: var(--sy-panel);
+  box-shadow: 0 5px 18px #0006;
+}
+.sy-pin-menu .sy-replay-toggle { justify-content: space-between; }
 .sy-pin-menu button {
   justify-content: flex-start;
   height: 32px;

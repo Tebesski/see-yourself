@@ -13,8 +13,12 @@ export function pinIsHidden(note) {
 }
 
 export function canViewPin(note, user = game.user) {
+  return user.isGM || !pinIsHidden(note) && hasPinPermission(note, user);
+}
+
+export function hasPinPermission(note, user = game.user) {
   if (user.isGM) return true;
-  return !pinIsHidden(note) && !!note.page && !!note.entry?.testUserPermission(user, "OBSERVER")
+  return !!note.page && !!note.entry?.testUserPermission(user, "OBSERVER")
     && note.page.testUserPermission(user, "OBSERVER");
 }
 
@@ -25,6 +29,7 @@ export function readReveal(note) {
 function revealSettings(saved) {
   return {
     enabled: saved?.enabled === true,
+    onShow: saved?.onShow === true,
     textEnabled: saved?.textEnabled ?? Boolean(saved?.text),
     text: saved?.text ?? "",
     sound: saved?.sound ?? DEFAULT_REVEAL_SOUND,

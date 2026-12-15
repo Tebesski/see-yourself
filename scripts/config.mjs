@@ -114,6 +114,7 @@ class PinConfig extends ApplicationV2 {
           <legend>Reveal</legend>
           <label class="sy-check"><input type="checkbox" name="revealEnabled"> Reveal animation</label>
           <fieldset class="sy-reveal-options" data-reveal-options aria-label="Reveal animation options">
+            <label class="sy-check"><input type="checkbox" name="revealOnShow"> Play Reveal animation on Show</label>
             <label class="sy-check"><input type="checkbox" name="revealTextEnabled"> Show reveal text</label>
             <label class="sy-field">Reveal text <textarea name="revealText" rows="2"></textarea></label>
             <div class="sy-field">
@@ -172,6 +173,7 @@ class PinConfig extends ApplicationV2 {
     const revealEnabled = fields.querySelector("[name='revealEnabled']");
     const revealSound = fields.querySelector("[name='revealSound']");
     revealEnabled.checked = reveal.enabled;
+    fields.querySelector("[name='revealOnShow']").checked = reveal.onShow;
     const revealText = fields.querySelector("[name='revealText']");
     const revealTextEnabled = fields.querySelector("[name='revealTextEnabled']");
     revealText.value = reveal.text;
@@ -275,7 +277,7 @@ class PinConfig extends ApplicationV2 {
     const button = form.querySelector("[type='submit']");
     const restricted = form.elements.access.value === "restricted";
     const {
-      revealEnabled, revealTextEnabled, revealText, revealSound, revealRipple, revealDistance, revealPin,
+      revealEnabled, revealOnShow, revealTextEnabled, revealText, revealSound, revealRipple, revealDistance, revealPin,
       revealPan, revealZoom, revealVignette
     } = form.elements;
     const data = {
@@ -286,6 +288,7 @@ class PinConfig extends ApplicationV2 {
       autoPlay: form.elements.autoPlay.checked,
       reveal: {
         enabled: revealEnabled.checked,
+        onShow: revealOnShow.checked,
         textEnabled: revealTextEnabled.checked,
         text: revealText.value.trim(),
         sound: revealEnabled.checked ? readMediaInput(revealSound) : revealSound.value.trim(),

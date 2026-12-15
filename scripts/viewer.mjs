@@ -49,17 +49,20 @@ function textContent(html) {
 }
 
 function previewText(note, html) {
-  if (!html) return null;
   const page = note.page;
   const cached = page && excerpts.get(page);
   if (cached?.html === html) return cached.content;
+  if (!html) {
+    if (page) excerpts.set(page, {html, content: null, source: page.text?.content});
+    return null;
+  }
   const content = textContent(html);
   content.querySelectorAll("audio, video, iframe, object, embed, button, input").forEach(node => node.remove());
   for (const image of content.querySelectorAll("img")) {
     image.decoding = "async";
     image.loading = "lazy";
   }
-  if (page) excerpts.set(page, {html, content});
+  if (page) excerpts.set(page, {html, content, source: page.text?.content});
   return content;
 }
 
@@ -72,7 +75,9 @@ export function warmPreview(note) {
       preparing.delete(next);
       const pin = next.parent === canvas.scene ? next.object : null;
       if (pin?.worldVisible && !canvas.isOffscreen(pin) && !pinIsHidden(next) && canViewPin(next)) {
-        previewText(next, readPin(next).text);
+        const page = next.page;
+        const cached = page && excerpts.get(page);
+        if (!cached || cached.source !== page.text?.content) previewText(next, readPin(next).text);
       }
       if (deadline.timeRemaining() < 4) break;
     }
@@ -120,8 +125,13 @@ function gallery(images, onZoom, {compact = false} = {}) {
       const index = (start + offset) % images.length;
       cards.set(index, visibleCards.get(index) ?? createCard(index));
     }
+    for (const [index, card] of visibleCards) if (!cards.has(index)) card.remove();
     visibleCards = cards;
-    strip.replaceChildren(...cards.values());
+    let next = strip.firstElementChild;
+    for (const card of cards.values()) {
+      if (card === next) next = next.nextElementSibling;
+      else strip.insertBefore(card, next);
+    }
     if (position) position.textContent = `Image ${start + 1} of ${images.length}`;
     if (animate && !reducedMotion.matches) {
       fade?.cancel();

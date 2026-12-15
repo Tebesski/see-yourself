@@ -1,12 +1,18 @@
 import {openConfig} from "./config.mjs";
-import {canViewPin, element, getSavedPinPage, isPin, MODULE_ID, organizeSavedPins, pinIsHidden, placeSavedPin, removePin} from "./journal.mjs";
-import {clearRevealEffects, isRevealVisible, queueRevealCheck, refreshRevealCandidates, syncRevealHistory} from "./reveal.mjs";
+import {canViewPin, element, getSavedPinPage, isPin, MODULE_ID, organizeSavedPins, pinIsHidden, placeSavedPin, readReveal, removePin} from "./journal.mjs";
+import {clearRevealEffects, isRevealVisible, queueRevealCheck, receiveRevealUpdate, refreshRevealCandidates, replayReveal, syncRevealHistory, toggleRevealVisibility} from "./reveal.mjs";
 import {clearPreviewPreparation, closeViewer, dismissPreviewOutside, hidePreview, isPreviewOpenFor, leavePreviewAnchor, showPreview, showViewer, warmPreview} from "./viewer.mjs";
 
 const TOOL_NAME = "see-yourself";
 const EYE_OUTLINE = "M -16 0 C -10 -6.5 -5.5 -8.4 0 -8.4 C 5.5 -8.4 10 -6.5 16 0 C 10 6.5 5.5 8.4 0 8.4 C -5.5 8.4 -10 6.5 -16 0 Z";
 const REVEAL_GLOW_DURATION = 1450;
 const REVEAL_GLOW_PULSES = 2;
+const MENU_WIDTH = 186;
+const REPLAY_MENU_HEIGHT = 178;
+const REPLAY_ACTIONS = [
+  ["full", "Play full"], ["ripple", "Play Ripple"], ["text", "Play text"],
+  ["sound", "Play sound"], ["pan", "Play pan and highlight"]
+];
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const scenePins = new Set();
 const idlePins = new Set();
@@ -15,9 +21,35 @@ let menuPin;
 let eyeTimer;
 let eyeTextures;
 let glowTexture;
+let eyeAnimations = new Set();
+let activeEyeAnimations;
+let eyeFrame;
+
+function advanceEyeAnimations(now) {
+  eyeFrame = undefined;
+  activeEyeAnimations = eyeAnimations;
+  eyeAnimations = new Set();
+  for (const callback of activeEyeAnimations) callback(now);
+  activeEyeAnimations = undefined;
+}
+
+function scheduleEyeAnimation(callback) {
+  eyeAnimations.add(callback);
+  eyeFrame ??= requestAnimationFrame(advanceEyeAnimations);
+  return callback;
+}
+
+function cancelEyeAnimation(callback) {
+  activeEyeAnimations?.delete(callback);
+  if (!eyeAnimations.delete(callback) || eyeAnimations.size) return;
+  cancelAnimationFrame(eyeFrame);
+  eyeFrame = undefined;
+}
 
 function closeMenu() {
   if (!menuPin) return;
+  contextMenu.querySelector(".sy-replay-menu").hidden = true;
+  contextMenu.querySelector(".sy-replay-toggle").setAttribute("aria-expanded", "false");
   contextMenu.hidden = true;
   menuPin = undefined;
 }
@@ -27,8 +59,50 @@ function makeMenu() {
   menu.hidden = true;
   const hide = element("button", "", "Hide");
   const configure = element("button", "", "Configure");
+  const replay = element("button", "sy-replay-toggle", "Play Reveal animation");
+  const arrow = element("i", "fa-solid fa-chevron-right");
+  arrow.setAttribute("aria-hidden", "true");
+  replay.append(arrow);
+  replay.setAttribute("aria-expanded", "false");
+  replay.setAttribute("aria-controls", "sy-replay-menu");
+  const submenu = element("div", "sy-replay-menu");
+  submenu.id = "sy-replay-menu";
+  submenu.hidden = true;
+  submenu.setAttribute("role", "group");
+  submenu.setAttribute("aria-label", "Reveal effects");
+  for (const [mode, label] of REPLAY_ACTIONS) {
+    const action = element("button", "", label);
+    action.type = "button";
+    action.addEventListener("click", async () => {
+      const note = menuPin.document;
+      closeMenu();
+      try {
+        await replayReveal(note, mode);
+      } catch (error) {
+        Hooks.onError("See Yourself replay reveal", error, {log: "error", notify: "error"});
+      }
+    });
+    submenu.append(action);
+  }
+  const toggleSubmenu = (open, focus = false) => {
+    submenu.hidden = !open;
+    replay.setAttribute("aria-expanded", String(open));
+    if (focus) (open ? submenu.firstElementChild : replay).focus();
+  };
+  replay.addEventListener("click", () => toggleSubmenu(submenu.hidden));
+  replay.addEventListener("keydown", event => {
+    if (event.key !== "ArrowRight") return;
+    event.preventDefault();
+    toggleSubmenu(true, true);
+  });
+  submenu.addEventListener("keydown", event => {
+    if (!["ArrowLeft", "Escape"].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleSubmenu(false, true);
+  });
   const remove = element("button", "", "Remove");
-  hide.type = configure.type = remove.type = "button";
+  hide.type = configure.type = replay.type = remove.type = "button";
   remove.title = "Remove pin from scene";
   menu.setAttribute("role", "group");
   menu.setAttribute("aria-label", "See Yourself pin actions");
@@ -36,7 +110,7 @@ function makeMenu() {
     const pin = menuPin;
     closeMenu();
     try {
-      await pin.document.setFlag(MODULE_ID, "hidden", !pinIsHidden(pin.document));
+      await toggleRevealVisibility(pin.document);
     } catch (error) {
       Hooks.onError("See Yourself hide", error, {log: "error", notify: "error"});
     }
@@ -55,7 +129,7 @@ function makeMenu() {
       Hooks.onError("See Yourself remove", error, {log: "error", notify: "error"});
     }
   });
-  menu.append(hide, configure, remove);
+  menu.append(hide, configure, replay, submenu, remove);
   document.body.append(menu);
   return menu;
 }
@@ -66,10 +140,26 @@ function openMenu(pin, event) {
   const edge = canvas.clientCoordinatesFromCanvas({x: pin.x + pin.document.iconSize / 2, y: pin.y});
   const gap = edge.x - center.x + 7;
   const right = center.x + gap;
-  const fitsRight = right + 142 <= innerWidth;
-  menu.style.left = fitsRight ? `${right}px` : "auto";
-  menu.style.right = fitsRight ? "auto" : `${Math.min(innerWidth - 142, innerWidth - center.x + gap)}px`;
-  menu.style.top = `clamp(4px, ${event.clientY}px, calc(100vh - 116px))`;
+  const enabled = readReveal(pin.document).enabled;
+  const menuHeight = enabled ? 144 : 110;
+  const idealX = right + MENU_WIDTH <= innerWidth - 4 ? right : center.x - gap - MENU_WIDTH;
+  const x = Math.max(4, Math.min(idealX, innerWidth - MENU_WIDTH - 4));
+  const y = Math.max(4, Math.min(event.clientY, innerHeight - menuHeight - 4));
+  let submenuX = x + MENU_WIDTH + 4;
+  let submenuY = y + 70;
+  if (submenuX + MENU_WIDTH > innerWidth - 4) {
+    submenuX = x - MENU_WIDTH - 4;
+    if (submenuX < 4) {
+      submenuX = x;
+      submenuY = y + menuHeight + 4 <= innerHeight - REPLAY_MENU_HEIGHT
+        ? y + menuHeight + 4 : Math.max(4, y - REPLAY_MENU_HEIGHT - 4);
+    }
+  }
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+  menu.style.setProperty("--sy-submenu-left", `${submenuX}px`);
+  menu.style.setProperty("--sy-submenu-top", `${Math.max(4, Math.min(submenuY, innerHeight - REPLAY_MENU_HEIGHT - 4))}px`);
+  menu.querySelector(".sy-replay-toggle").hidden = !enabled;
   menu.firstElementChild.textContent = pinIsHidden(pin.document) ? "Show" : "Hide";
   menuPin = pin;
   menu.hidden = false;
@@ -154,6 +244,15 @@ function getGlowTexture() {
 }
 
 function installNoteClass() {
+  class EyeControlIcon extends foundry.canvas.containers.ControlIcon {
+    _refresh() {
+      // The eye supplies its own artwork. Core only needs the centered hit area.
+      this.pivot.set(this.size / 2);
+      this.hitArea.width = this.hitArea.height = this.size;
+      foundry.canvas.interaction.MouseInteractionManager.emulateMoveEvent();
+    }
+  }
+
   CONFIG.Note.objectClass = class SeeYourselfNote extends CONFIG.Note.objectClass {
     eyeGraphic;
     #strike;
@@ -172,22 +271,25 @@ function installNoteClass() {
     }
 
     _drawControlIcon() {
-      const icon = super._drawControlIcon();
-      if (isPin(this.document)) {
-        icon.texture = PIXI.Texture.EMPTY;
-        icon.bg.visible = false;
-        icon.border.visible = false;
-        icon.icon.visible = false;
-        icon.tooltip.visible = false;
-        this.eyeGraphic = icon.addChild(drawEye());
-        this.#strike = icon.addChild(new PIXI.Graphics());
-        this.#strike.eventMode = "none";
-        this.#strike.lineStyle(4, 0x161616).moveTo(-16, 12).lineTo(16, -12);
-        this.#strike.lineStyle(2, 0x898989).moveTo(-16, 12).lineTo(16, -12);
-        this.#strike.alpha = 0.68;
-        if (!this.isPreview) scenePins.add(this);
-      }
+      if (!isPin(this.document)) return super._drawControlIcon();
+      const icon = new EyeControlIcon({size: this.document.iconSize});
+      icon.bg.visible = icon.border.visible = icon.icon.visible = icon.tooltip.visible = false;
+      this.#strike = undefined;
+      this.eyeGraphic = icon.addChild(drawEye());
+      if (!this.isPreview) scenePins.add(this);
       return icon;
+    }
+
+    #drawStrike() {
+      const strike = this.controlIcon.addChild(new PIXI.Graphics());
+      strike.eventMode = "none";
+      strike.lineStyle(4, 0x161616).moveTo(-16, 12).lineTo(16, -12);
+      strike.lineStyle(2, 0x898989).moveTo(-16, 12).lineTo(16, -12);
+      strike.alpha = 0.68;
+      const size = this.document.iconSize;
+      strike.position.set(size / 2);
+      strike.scale.set(size / 40);
+      return strike;
     }
 
     _drawTooltip() {
@@ -238,7 +340,7 @@ function installNoteClass() {
     }
 
     #blink() {
-      cancelAnimationFrame(this.#blinkFrame);
+      cancelEyeAnimation(this.#blinkFrame);
       const duration = between(160, 235);
       const midpoint = duration * 0.42;
       let start;
@@ -254,20 +356,22 @@ function installNoteClass() {
         const elapsed = now - start;
         const phase = elapsed <= midpoint ? elapsed / midpoint : (duration - elapsed) / (duration - midpoint);
         eye.scale.y = eye.scale.x * (1 - 0.87 * Math.sin(Math.max(phase, 0) * Math.PI / 2) ** 2);
-        if (elapsed < duration) this.#blinkFrame = requestAnimationFrame(tick);
+        if (elapsed < duration) this.#blinkFrame = scheduleEyeAnimation(tick);
       };
-      this.#blinkFrame = requestAnimationFrame(tick);
+      this.#blinkFrame = scheduleEyeAnimation(tick);
     }
 
-    playRevealGlow() {
-      if (!this.controlIcon || this.controlIcon.destroyed || !this.eyeGraphic || pinIsHidden(this.document)) return;
+    playRevealGlow(replay = false) {
+      if (!this.controlIcon || this.controlIcon.destroyed || !this.eyeGraphic || (!replay && pinIsHidden(this.document))) return;
       this.#stopRevealGlow();
       const icon = this.controlIcon;
       const sprite = new PIXI.Sprite(getGlowTexture());
       sprite.eventMode = "none";
       sprite.anchor.set(0.5);
       sprite.alpha = 0;
-      icon.addChildAt(sprite, icon.getChildIndex(this.eyeGraphic));
+      const standalone = replay && !this.worldVisible;
+      if (standalone) canvas.overlay.addChild(sprite);
+      else icon.addChildAt(sprite, icon.getChildIndex(this.eyeGraphic));
       this.#revealGlow = sprite;
       let start;
       const pulse = now => {
@@ -275,17 +379,21 @@ function installNoteClass() {
         start ??= now;
         const time = Math.min((now - start) / REVEAL_GLOW_DURATION, 1);
         const envelope = Math.min(time * 8, (1 - time) * 4, 1);
-        sprite.position.set(this.document.iconSize / 2);
-        sprite.width = sprite.height = this.document.iconSize * (1.08 + 0.08 * time);
+        let size = this.document.iconSize;
+        if (standalone) {
+          sprite.position.copyFrom(canvas.clientCoordinatesFromCanvas(this.document));
+          size *= canvas.stage.scale.x;
+        } else sprite.position.set(size / 2);
+        sprite.width = sprite.height = size * (1.08 + 0.08 * time);
         sprite.alpha = envelope * (0.23 + 0.77 * Math.sin(time * Math.PI * REVEAL_GLOW_PULSES) ** 2);
-        if (time < 1) this.#glowFrame = requestAnimationFrame(pulse);
+        if (time < 1) this.#glowFrame = scheduleEyeAnimation(pulse);
         else this.#stopRevealGlow();
       };
-      this.#glowFrame = requestAnimationFrame(pulse);
+      this.#glowFrame = scheduleEyeAnimation(pulse);
     }
 
     #stopRevealGlow() {
-      cancelAnimationFrame(this.#glowFrame);
+      cancelEyeAnimation(this.#glowFrame);
       const sprite = this.#revealGlow;
       if (sprite && !sprite.destroyed) sprite.destroy();
       this.#revealGlow = undefined;
@@ -294,7 +402,7 @@ function installNoteClass() {
     setEyeLook(x = 0, y = 0) {
       const iris = this.eyeGraphic?.children[1];
       if (!iris || iris.destroyed || pinIsHidden(this.document)) return;
-      cancelAnimationFrame(this.#gazeFrame);
+      cancelEyeAnimation(this.#gazeFrame);
       const from = {x: iris.x, y: iris.y};
       const length = Math.hypot(x, y) || 1;
       const to = {x: 5.2 * x / length, y: 2.3 * y / length};
@@ -309,14 +417,14 @@ function installNoteClass() {
         const time = Math.min((now - start) / 95, 1);
         const progress = 1 - (1 - time) ** 2;
         iris.position.set(from.x + (to.x - from.x) * progress, from.y + (to.y - from.y) * progress);
-        if (time < 1) this.#gazeFrame = requestAnimationFrame(move);
+        if (time < 1) this.#gazeFrame = scheduleEyeAnimation(move);
       };
-      this.#gazeFrame = requestAnimationFrame(move);
+      this.#gazeFrame = scheduleEyeAnimation(move);
     }
 
     #resetEye() {
-      cancelAnimationFrame(this.#gazeFrame);
-      cancelAnimationFrame(this.#blinkFrame);
+      cancelEyeAnimation(this.#gazeFrame);
+      cancelEyeAnimation(this.#blinkFrame);
       this.#stopRevealGlow();
       this.eyeGraphic.scale.y = this.eyeGraphic.scale.x;
       this.eyeGraphic.children[1].position.set(0);
@@ -342,6 +450,7 @@ function installNoteClass() {
       this.tooltip.visible = false;
       this.controlIcon.tooltip.visible = false;
       const hidden = pinIsHidden(this.document);
+      if (hidden) this.#strike ??= this.#drawStrike();
       if (this.#strike) this.#strike.visible = hidden;
       const highlighted = this.hover || this.controlled;
       if (this.eyeGraphic) this.eyeGraphic.alpha = hidden ? 0.53 : highlighted ? 1 : 0.88;
@@ -349,7 +458,9 @@ function installNoteClass() {
 
     _onUpdate(changed, options, userId) {
       super._onUpdate(changed, options, userId);
-      if (isPin(this.document) && changed.flags?.[MODULE_ID]) this.renderFlags.set({refreshState: true});
+      if (!isPin(this.document) || !changed.flags?.[MODULE_ID]) return;
+      if (changed.flags[MODULE_ID].hidden === true) this.#stopRevealGlow();
+      this.renderFlags.set({refreshState: true});
     }
 
     _createInteractionManager() {
@@ -407,15 +518,19 @@ function installNoteClass() {
 
     _pasteObject(offset, options) {
       const data = super._pasteObject(offset, options);
-      if (isPin(this.document) && options?.hidden) data.flags = {[MODULE_ID]: {pin: true, hidden: true}};
+      if (isPin(this.document) && (!options?.cut || options?.hidden)) {
+        const flags = options?.cut ? {} : {showReveal: null, revealCue: null};
+        if (options?.hidden) flags.hidden = true;
+        data.flags = {[MODULE_ID]: flags};
+      }
       return data;
     }
 
     _destroy(options) {
       scenePins.delete(this);
       if (idlePins.delete(this) && !idlePins.size) stopIdleEyes();
-      cancelAnimationFrame(this.#gazeFrame);
-      cancelAnimationFrame(this.#blinkFrame);
+      cancelEyeAnimation(this.#gazeFrame);
+      cancelEyeAnimation(this.#blinkFrame);
       this.#stopRevealGlow();
       if (isPin(this.document) && !this.isPreview) {
         if (menuPin === this) closeMenu();
@@ -503,16 +618,14 @@ function updateIdleEyeTimer() {
 
 function refreshJournal(journal) {
   if (!canvas.ready) return;
-  let relevant = false;
   for (const pin of scenePins) {
     if (pin.document.entryId !== journal.id) continue;
-    relevant = true;
     pin.renderFlags.set({refreshVisibility: true});
     hidePreview(pin);
     warmPreview(pin.document);
     if (!canViewPin(pin.document)) closeViewer(pin, true);
+    refreshRevealCandidates(pin.document);
   }
-  if (relevant) refreshRevealCandidates();
 }
 
 Hooks.once("init", () => {
@@ -553,14 +666,15 @@ Hooks.on("hoverNote", (pin, hovered) => {
   else leavePreviewAnchor(pin);
 });
 
-Hooks.on("updateNote", note => {
+Hooks.on("updateNote", (note, changed, _options, userId) => {
   if (!isPin(note)) return;
+  receiveRevealUpdate(note, changed.flags?.[MODULE_ID], userId);
   const pin = note.object;
   if (pin) {
     hidePreview(pin);
     if (!canViewPin(note) || !isRevealVisible(note)) closeViewer(pin, true);
   }
-  refreshRevealCandidates();
+  if (!changed.flags?.[MODULE_ID]?.revealCue || Object.keys(changed.flags[MODULE_ID]).length > 1) refreshRevealCandidates(note);
 });
 
 for (const hook of ["updateJournalEntry", "deleteJournalEntry"]) Hooks.on(hook, refreshJournal);
@@ -568,9 +682,9 @@ for (const hook of ["updateJournalEntryPage", "deleteJournalEntryPage"]) Hooks.o
 Hooks.on("createNote", note => {
   if (!isPin(note)) return;
   warmPreview(note);
-  refreshRevealCandidates();
+  refreshRevealCandidates(note);
 });
-Hooks.on("deleteNote", note => { if (isPin(note)) refreshRevealCandidates(); });
+Hooks.on("deleteNote", note => { if (isPin(note)) refreshRevealCandidates(note); });
 Hooks.on("refreshToken", (token, flags) => {
   if (!token.isPreview && (flags.refreshPosition || flags.refreshSize)) queueRevealCheck(token);
 });
